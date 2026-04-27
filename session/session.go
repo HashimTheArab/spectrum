@@ -156,51 +156,60 @@ func (s *Session) TransferContext(ctx context.Context, addr string) (err error) 
 	s.serverMu.RLock()
 	origin := s.serverAddr
 	s.serverMu.RUnlock()
+
 	processorCtx := NewContext()
 	s.Processor().ProcessPreTransfer(processorCtx, &origin, &addr)
 	if processorCtx.Cancelled() {
 		return errors.New("processor failed")
 	}
+
 	if !s.transferring.CompareAndSwap(false, true) {
 		return errors.New("transfer already in progress")
 	}
+
 	releaseTransfer := func() {
 		s.transferring.Store(false)
 	}
 
 	s.sendMetadata(true)
+
 	conn, err := s.dial(ctx, addr)
 	if err != nil {
 		releaseTransfer()
-		s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr)
+		s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr, err)
 		return fmt.Errorf("dialer failed: %w", err)
 	}
 
 	conn.OnConnect(func(err error) {
 		defer releaseTransfer()
+
 		if err != nil {
-			s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr)
+			s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr, err)
 			return
 		}
 
 		gameData := conn.GameData()
 		s.animation.Play(s.client, gameData)
-		s.sendGameData(conn.GameData())
+		s.sendGameData(gameData)
+
 		if err := conn.DoSpawn(); err != nil {
-			s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr)
+			s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr, err)
 			return
 		}
+
 		s.inFallback.Store(false)
 		s.animation.Clear(s.client, gameData)
 		s.Processor().ProcessPostTransfer(NewContext(), &origin, &addr)
 		s.logger.Debug("transferred session", "origin", origin, "target", addr)
 	})
 
+	// Only call this once
 	if err := conn.DoConnect(); err != nil {
 		releaseTransfer()
-		s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr)
+		s.Processor().ProcessTransferFailure(NewContext(), &origin, &addr, err)
 		return fmt.Errorf("connection sequence failed: %w", err)
 	}
+
 	return nil
 }
 
@@ -330,15 +339,27 @@ func (s *Session) fallback() error {
 		return errors.New("already in fallback")
 	}
 
+	s.serverMu.RLock()
+	origin := s.serverAddr
+	s.serverMu.RUnlock()
+	processorCtx := NewContext()
 	addr, err := s.discovery.DiscoverFallback(s.client)
 	if err != nil {
+		s.Processor().ProcessFallbackFailure(processorCtx, &origin, nil, err)
 		return fmt.Errorf("discovery failed: %w", err)
+	}
+
+	s.Processor().ProcessPreFallback(processorCtx, &origin, &addr)
+	if processorCtx.Cancelled() {
+		return errors.New("processor failed")
 	}
 
 	s.logger.Debug("transferring session to a fallback server", "addr", addr)
 	if err := s.Transfer(addr); err != nil {
+		s.Processor().ProcessFallbackFailure(processorCtx, &origin, &addr, err)
 		return fmt.Errorf("transfer failed: %w", err)
 	}
+	s.Processor().ProcessPostFallback(processorCtx, &origin, &addr)
 	return nil
 }
 
